@@ -32,6 +32,35 @@ over omgivelsene, slik at de kan ta egne valg om hvor de ferdes.
 - Lar eieren slette sin egen observasjon. Innloggede kan rapportere andres: en rapport skjuler
   observasjonen for den som rapporterer, og tre rapporter fra ulike kontoer skjuler den for alle.
 - Deler observasjoner mellom brukere som åpner samme server.
+- Holder tilbake tekst som kan identifisere en person til en moderator har godkjent den (se «Moderering»).
+- Lar brukere slette sin egen konto, med observasjonene sine, under profilen.
+- Har en personvernerklæring på `/personvern` og vilkår og regler på `/vilkar`, lenket fra menyen og
+  registreringen.
+
+## Moderering
+
+Skjemaet ber brukeren beskrive hva som skjer, ikke hvem. Når en observasjon sendes inn, sjekker
+`moderation.py` beskrivelsen og et stedsnavn brukeren har skrevet selv. Den ser etter personnavn,
+telefonnummer, bilnummer, e-postadresser og @-brukernavn. Finner den noe, får brukeren se hva og kan
+endre teksten. Velger brukeren å sende likevel, lagres observasjonen som `pending` og vises ikke før en
+administrator har godkjent den.
+
+Navn som er del av et stedsnavn, flagges ikke: «Karl Johan», «Kirsten Flagstads plass», «Kong Olav»
+og alle holdeplassnavn i Entur-dataene, som «Ola Narr». Navn som også er vanlige ord, som «Per», «Liv»
+og «Hans», flagges bare med stor forbokstav inne i en setning. Filteret kjenner ikke alle navn og kan
+ta feil begge veier. Det er en hjelp for moderatorene, ikke en garanti.
+
+**Adminpanelet** ligger på `/admin`. Filene ligger i `admin/`, utenfor `web/`, så de kan ikke hentes som
+vanlige filer. Serveren gir dem bare til en innlogget administrator, og alle andre får samme 404 som for
+en side som ikke finnes. Alle data og handlinger sjekker i tillegg admintilgangen i API-et. Der kan en administrator godkjenne eller slette observasjoner som
+venter eller er rapportert, og utestenge eller slippe inn igjen brukere. En utestengt bruker logges ut,
+mister sine aktive observasjoner og kan ikke logge inn. Hver handling logges med administratorens
+navn, og loggen slettes etter 30 dager. Gjør en eksisterende bruker til administrator slik:
+
+```bash
+python3 server.py make-admin <brukernavn>
+python3 server.py remove-admin <brukernavn>
+```
 
 ## Kjør lokalt
 
@@ -78,7 +107,8 @@ Enheter uten WebGL 2 bruker Kartverkets vanlige fargekart som reservekart; dette
 ## Lagring
 
 Alt lagres i SQLite-databasen `storage/beeware.db`: brukere med XP og antall likes, sesjoner,
-observasjoner, likes og rapporter. Observasjoner vises i 3 timer, mens XP blir værende. Utløpte observasjoner
+observasjoner, likes, rapporter og modereringsloggen. Nye kolonner legges til automatisk i databaser
+fra før modereringen. Observasjoner vises i 3 timer, mens XP blir værende. Utløpte observasjoner
 slettes når neste observasjon sendes inn, og utløpte sesjoner ved neste innlogging. En like og XP-en
 den gir, lagres i samme transaksjon, og det samme gjelder en ny bruker og første innlogging.
 `storage/` opprettes automatisk og ignoreres av Git. Ikke del databasen; den inneholder brukerdata.
@@ -106,6 +136,13 @@ Dette må på plass før appen legges ut på nett:
   opptatt. Proxyen må ta imot hele forespørselen før den sendes videre. nginx gjør det som
   standard (`proxy_request_buffering on`); i Caddy må `request_buffers 4KiB` settes under
   `reverse_proxy`. HTTPS trengs også for GPS på mobil og for `Secure`-cookies.
+- **Fyll ut personvernerklæringen.** `web/personvern.html` sier at et privat prosjekt er
+  behandlingsansvarlig og gir kontaktadressen. Før lansering bør det stå fullt navn (eller
+  organisasjon) på den som er ansvarlig. Les også gjennom vilkårene i `web/vilkar.html`.
+- **Logger i proxyen.** Personvernerklæringen sier at IP-adresser ikke lagres. Hvis proxyen fører
+  tilgangslogger, må erklæringen nevne dem og hvor lenge de lagres, eller så må loggene slås av.
+- **Gjør deg selv til administrator** med `python3 server.py make-admin <brukernavn>`, og følg med på
+  `/admin`, særlig køen som venter på godkjenning.
 - **Følg vilkårene for karttjenestene.** [OpenFreeMap](https://openfreemap.org/) er hovedtjenesten,
   og Kartverkets åpne flistjeneste er reserve for enheter uten WebGL 2. Begge leveres uten garanti
   for oppetid. Behold kildehenvisningene i kartet. Ved bytte av kartleverandør må domenene også

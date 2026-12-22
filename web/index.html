@@ -9,7 +9,7 @@
     <link rel="preload" href="/fonts/Commissioner-Variable.ttf" as="font" type="font/ttf" crossorigin />
     <link rel="stylesheet" href="/vendor/leaflet.css" />
     <link rel="stylesheet" href="/vendor/maplibre-gl.css" />
-    <link rel="stylesheet" href="/styles.css?v=10" />
+    <link rel="stylesheet" href="/styles.css?v=12" />
   </head>
   <body>
     <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
@@ -72,10 +72,12 @@
             <ul id="routeOptions" class="suggestions" role="listbox" aria-label="Linjer" hidden></ul>
 
             <div class="form-field">
-              <textarea id="noteInput" name="note" rows="3" maxlength="160" placeholder="For eksempel truende oppførsel ved inngangen til holdeplassen"></textarea>
+              <textarea id="noteInput" name="note" rows="3" maxlength="160" placeholder="For eksempel truende oppførsel ved inngangen til holdeplassen" aria-describedby="noteRule"></textarea>
               <label for="noteInput">Kort beskrivelse</label>
               <svg class="field-line" viewBox="0 -16 300 32" preserveAspectRatio="none" aria-hidden="true"><path d="M0 0 Q150 0 300 0"><animate attributeName="d" values="M0 0 Q150 0 300 0;M0 0 Q150 28 300 0;M0 0 Q150 -20 300 0;M0 0 Q150 0 300 0" keyTimes="0;0.3;0.65;1" dur="640ms" begin="indefinite" /></path></svg>
             </div>
+
+            <p id="noteRule" class="tiny note-rule">Beskriv <strong>hva</strong> som skjer, ikke <strong>hvem</strong>. Ikke skriv navn, bilnummer, telefonnummer eller annet som kan identifisere noen. Ved akutt fare: ring 112.</p>
 
             <button type="submit" class="primary publish-button"><svg class="icon" aria-hidden="true"><use href="#i-send" /></svg>Publiser observasjon</button>
             <p id="formStatus" class="status" role="status"></p>
@@ -90,6 +92,12 @@
           <p id="feedStatus" class="status error" role="status"></p>
           <div id="feed" class="feed"></div>
         </section>
+
+        <footer class="panel-footer tiny">
+          <a href="/vilkar">Vilkår og regler</a>
+          <a href="/personvern">Personvern</a>
+          <a href="mailto:bjorgojens@gmail.com">Klage eller sletting: bjorgojens@gmail.com</a>
+        </footer>
       </aside>
 
       <main class="map-wrap">
@@ -135,6 +143,7 @@
                   <svg class="field-feedback field-invalid icon" aria-hidden="true"><use href="#i-close" /></svg>
                   <svg class="field-line" viewBox="0 -16 300 32" preserveAspectRatio="none" aria-hidden="true"><path d="M0 0 Q150 0 300 0"><animate attributeName="d" values="M0 0 Q150 0 300 0;M0 0 Q150 28 300 0;M0 0 Q150 -20 300 0;M0 0 Q150 0 300 0" keyTimes="0;0.3;0.65;1" dur="640ms" begin="indefinite" /></path></svg>
                 </div>
+                <p class="tiny auth-terms">Ved å lage bruker godtar du <a href="/vilkar">vilkårene</a>. Les hvordan vi behandler <a href="/personvern">personopplysninger</a>.</p>
                 <button type="submit" class="ghost strong">Lag bruker</button>
               </form>
             </div>
@@ -158,6 +167,21 @@
               <button id="logoutBtn" class="profile-logout" type="button"><svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>Logg ut</button>
             </div>
 
+            <div id="accountTools" class="account-tools hidden">
+              <a id="adminLink" class="admin-link" href="/admin" hidden>Åpne adminpanelet</a>
+              <details class="delete-account">
+                <summary>Slett konto</summary>
+                <form id="deleteAccountForm">
+                  <p class="tiny">Kontoen, XP-en og observasjonene dine slettes for godt.</p>
+                  <div class="form-field">
+                    <input id="deletePassword" type="password" placeholder="passord" autocomplete="current-password" required />
+                    <label for="deletePassword">Bekreft med passord</label>
+                  </div>
+                  <button type="submit" class="ghost danger">Slett kontoen min</button>
+                </form>
+              </details>
+            </div>
+
             <p id="authStatus" class="status" role="status"></p>
           </div>
         </section>
@@ -174,9 +198,12 @@
     <script src="/vendor/leaflet.js"></script>
     <script src="/vendor/maplibre-gl-csp.js"></script>
     <script src="/vendor/leaflet-maplibre-gl.js"></script>
+    <script src="/vendor/gsap.min.js"></script>
+    <script src="/vendor/Flip.min.js"></script>
     <script src="/basemap.js"></script>
+    <script src="/motion.js"></script>
     <script src="/fields.js" type="module"></script>
     <script src="/cards.js" type="module"></script>
-    <script src="/app.js?v=8" type="module"></script>
+    <script src="/app.js?v=10" type="module"></script>
   </body>
 </html>

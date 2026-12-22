@@ -47,6 +47,9 @@ const currentUsername = document.querySelector("#currentUsername");
 const authStatus = document.querySelector("#authStatus");
 const authToggle = document.querySelector("#authToggle");
 const authContent = document.querySelector("#authContent");
+const accountTools = document.querySelector("#accountTools");
+const adminLink = document.querySelector("#adminLink");
+const deleteAccountForm = document.querySelector("#deleteAccountForm");
 const menuToggle = document.querySelector("#menuToggle");
 const sidePanel = document.querySelector("#sidePanel");
 const menuBackdrop = document.querySelector("#menuBackdrop");
@@ -215,7 +218,7 @@ async function fetchJson(url, { signal, ...options } = {}) {
     const response = await fetch(url, { credentials: "same-origin", ...options, signal: controller.signal });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.error || "Klarte ikke å hente data.");
+      throw Object.assign(new Error(payload.error || "Klarte ikke å hente data."), { payload });
     }
     return await response.json();
   } catch (error) {
@@ -361,6 +364,8 @@ function toggleAuth(open = !state.authOpen) {
   state.authOpen = open;
   if (!open && authContent.contains?.(document.activeElement)) authToggle.focus({ preventScroll: true });
   setPanelOpen(authContent, open);
+  // Waits for the panel to slide in before filling the bar.
+  if (open) renderXp(0.3);
   authToggle.setAttribute("aria-expanded", String(open));
   authToggle.setAttribute("aria-label", open ? "Lukk profil" : "Åpne profil");
 }
@@ -376,22 +381,42 @@ function updateAuthUi() {
   authContent.classList.toggle("is-logged-in", loggedIn);
   authForms.classList.toggle("hidden", loggedIn);
   userPanel.classList.toggle("hidden", !loggedIn);
+  accountTools.classList.toggle("hidden", !loggedIn);
+  adminLink.hidden = !state.user?.admin;
   currentUsername.textContent = loggedIn ? state.user.username : "";
-  userLevel.textContent = `Level ${state.stats?.level ?? 1}`;
-  userXp.textContent = `${state.stats?.xp ?? 0} XP`;
   userConfirmations.textContent = confirmations(state.stats?.likes_received ?? 0);
+  renderXp();
+}
+
+// The XP the user last saw in the open profile.
+let seenXp = null;
+
+function renderXp(delay = 0) {
   const xp = state.stats?.xp ?? 0;
+  const level = state.stats?.level ?? 1;
   const start = state.stats?.level_start_xp;
   const next = state.stats?.next_level_xp;
-  const hasProgress = loggedIn && Number.isFinite(start) && Number.isFinite(next) && next > start;
+  const hasProgress = Boolean(state.user) && Number.isFinite(start) && Number.isFinite(next) && next > start;
   xpProgressWrap.hidden = !hasProgress;
-  if (hasProgress) {
-    const level = state.stats.level;
-    xpProgress.max = next - start;
-    xpProgress.value = Math.max(0, Math.min(xp - start, next - start));
-    xpProgressText.textContent = `${Math.max(0, next - xp)} XP til level ${level + 1}`;
-    xpProgress.setAttribute("aria-valuetext", `${xp - start} av ${next - start} XP til level ${level + 1}`);
+  if (!hasProgress) {
+    seenXp = null;
+    userLevel.textContent = `Level ${level}`;
+    userXp.textContent = `${xp} XP`;
+    return;
   }
+  xpProgressText.textContent = `${Math.max(0, next - xp)} XP til level ${level + 1}`;
+  xpProgress.setAttribute("aria-valuetext", `${xp - start} av ${next - start} XP til level ${level + 1}`);
+  const shown = {
+    username: state.user.username,
+    xp,
+    level,
+    range: next - start,
+    value: Math.max(0, Math.min(xp - start, next - start)),
+  };
+  // A closed profile gets the new values at once; opening it replays the change from what was last seen.
+  const from = state.authOpen && seenXp?.username === shown.username ? seenXp : null;
+  fillXp({ progress: xpProgress, xpLabel: userXp, levelLabel: userLevel, from, to: shown, delay });
+  if (state.authOpen) seenXp = shown;
 }
 
 // A position from GPS keeps following GPS; any other choice stays until the user changes it.
@@ -454,15 +479,11 @@ function updateCurrentLocation(lat, lon, accuracy) {
 function renderFeed(items) {
   // The list is rebuilt on every refresh, so keyboard focus returns to the same like button.
   const focusedId = document.activeElement?.dataset?.likeId;
-  if (!items.length) {
-    feed.innerHTML = "<p class='tiny'>Ingen aktive observasjoner akkurat nå.</p>";
-    return;
-  }
-
-  feed.innerHTML = items
+  const empty = "<p class='tiny'>Ingen aktive observasjoner akkurat nå.</p>";
+  const html = items
     .map(
       (item) => `
-        <div class="feed-card">
+        <div class="feed-card" data-flip-id="${escapeHtml(item.id)}">
           <article class="feed-item" data-sighting-id="${escapeHtml(item.id)}">
             <header>
               <strong>${escapeHtml(item.stop_name || "Ukjent sted")}</strong>
@@ -485,7 +506,10 @@ function renderFeed(items) {
         </div>
       `
     )
-    .join("");
+    .join("") || empty;
+  flipFeed(feed, () => {
+    feed.innerHTML = html;
+  });
   if (focusedId) {
     feed.querySelector(`[data-like-id="${CSS.escape(focusedId)}"]`)?.focus();
   }
@@ -493,6 +517,8 @@ function renderFeed(items) {
 
 // Markers are updated in place, so a refresh does not close an open popup.
 const sightingMarkers = new Map();
+// Markers from the first load appear at once; later ones drop in so they are noticed.
+let sightingsShown = false;
 
 function renderSightings(items) {
   const current = new Set(items.map((item) => item.id));
@@ -514,6 +540,7 @@ function renderSightings(items) {
         .bindPopup("")
         .addTo(state.sightingsLayer);
       sightingMarkers.set(item.id, marker);
+      if (sightingsShown) dropMarker(marker);
     } else if (marker.ageClass !== ageClass) {
       marker.setIcon(makeIcon(ageClass));
     }
@@ -525,6 +552,7 @@ function renderSightings(items) {
       <span>${confirmations(item.likes_count)} · ${escapeHtml(item.reporter || "Anonym")} · ${formatAge(item.created_at)}</span>
     `);
   });
+  sightingsShown = true;
 }
 
 async function loadConfig() {
@@ -884,16 +912,30 @@ reportForm.addEventListener("submit", async (event) => {
   const note = noteInput.value.trim();
   // A stop GPS filled in may be one fix behind; the server picks the stop nearest the position sent.
   const stopFromGps = stopInput.dataset.fromGps === "true";
+  const report = {
+    lat: state.selectedLatLng.lat,
+    lon: state.selectedLatLng.lon,
+    stop_name: stopFromGps ? "" : stopInput.value.trim(),
+    stop_id: stopFromGps ? "" : stopInput.dataset.stopId || "",
+    route: routeInput.value.trim(),
+    note,
+  };
   let item;
   try {
-    item = await postJson("/api/sightings", {
-      lat: state.selectedLatLng.lat,
-      lon: state.selectedLatLng.lon,
-      stop_name: stopFromGps ? "" : stopInput.value.trim(),
-      stop_id: stopFromGps ? "" : stopInput.dataset.stopId || "",
-      route: routeInput.value.trim(),
-      note,
-    });
+    try {
+      item = await postJson("/api/sightings", report);
+    } catch (error) {
+      // Text that may name someone: the user rewrites it, or sends it to a moderator to check first.
+      if (!error.payload?.needs_confirmation) throw error;
+      const question = `${error.message}\n\nTrykk Avbryt for å endre teksten. Trykk OK hvis teksten ikke handler om en person: `
+        + "da sendes observasjonen til manuell godkjenning og vises ikke før en moderator har sett på den.";
+      if (!confirm(question)) {
+        setStatus(error.message, "error");
+        noteInput.focus?.();
+        return;
+      }
+      item = await postJson("/api/sightings", { ...report, confirm_flagged: true });
+    }
   } catch (error) {
     setStatus(error.message, "error");
     return;
@@ -904,7 +946,9 @@ reportForm.addEventListener("submit", async (event) => {
     noteInput.value = ""; // Keep a new note typed while this one was sent.
   }
   setStatus(
-    item.reporter === "Anonym" ? "Observasjonen er publisert anonymt." : `Observasjonen er publisert som ${item.reporter}.`,
+    item.pending
+      ? "Observasjonen er sendt til godkjenning og vises når en moderator har sett på den."
+      : item.reporter === "Anonym" ? "Observasjonen er publisert anonymt." : `Observasjonen er publisert som ${item.reporter}.`,
     "ok"
   );
   refresh().catch(showLoadError);
@@ -964,6 +1008,27 @@ logoutBtn.addEventListener("click", () =>
     refresh().catch(showLoadError);
   })
 );
+
+// Deleting the account asks for the password again and removes the user's own sightings with it.
+deleteAccountForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  return runAuth(async () => {
+    const password = deleteAccountForm.querySelector("input");
+    if (!confirm("Kontoen, XP-en og observasjonene dine slettes for godt. Vil du fortsette?")) {
+      return;
+    }
+    try {
+      await postJson("/api/auth/delete", { password: password.value });
+    } catch (error) {
+      setAuthStatus(error.message, "error");
+      return;
+    }
+    deleteAccountForm.reset();
+    setUser(null);
+    setAuthStatus("Kontoen din er slettet.", "ok");
+    refresh().catch(showLoadError);
+  });
+});
 
 // Each part starts on its own, so one failed request cannot stop GPS or refreshing.
 loadConfig().catch(showLoadError);
