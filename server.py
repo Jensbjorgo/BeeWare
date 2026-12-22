@@ -10,6 +10,7 @@ import math
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from collections import Counter, defaultdict, deque
@@ -20,12 +21,17 @@ from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+
+import moderation
 
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 WEB_DIR = BASE_DIR / "web"
+# Outside WEB_DIR, so the static file server never serves it: only admins get these files.
+ADMIN_DIR = BASE_DIR / "admin"
+ADMIN_FILES = {"/admin": ("admin.html", "text/html; charset=utf-8"), "/admin.js": ("admin.js", "text/javascript; charset=utf-8")}
 STORAGE_DIR = BASE_DIR / "storage"
 DB_FILE = STORAGE_DIR / "beeware.db"
 
@@ -51,6 +57,10 @@ SESSION_TTL_SECONDS = 14 * 24 * 60 * 60
 PBKDF2_ITERATIONS = 120_000
 XP_PER_LIKE = 10
 HIDE_AFTER_REPORTS = 3  # A sighting reported by this many accounts is hidden for everyone.
+MODERATION_LOG_DAYS = 30  # The log keeps the text of deleted reports, so it is kept no longer than this.
+CONTACT_EMAIL = "bjorgojens@gmail.com"
+# Pages served without their .html ending.
+PAGES = {"/": "/index.html", "/personvern": "/personvern.html", "/vilkar": "/vilkar.html"}
 MAX_BODY_BYTES = 4096
 REQUEST_TIMEOUT_SECONDS = 10
 MAX_CONNECTIONS = 64
@@ -309,7 +319,9 @@ CREATE TABLE IF NOT EXISTS users (
     created_at REAL NOT NULL,
     xp INTEGER NOT NULL DEFAULT 0,
     likes_received INTEGER NOT NULL DEFAULT 0,
-    sightings_count INTEGER NOT NULL DEFAULT 0
+    sightings_count INTEGER NOT NULL DEFAULT 0,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    banned_at REAL
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
@@ -327,7 +339,9 @@ CREATE TABLE IF NOT EXISTS sightings (
     created_at REAL NOT NULL,
     stop_id TEXT NOT NULL,
     stop_name TEXT NOT NULL,
-    distance_to_stop_m INTEGER
+    distance_to_stop_m INTEGER,
+    status TEXT NOT NULL DEFAULT 'visible',  -- 'pending' waits for a moderator: its text may identify someone.
+    flags TEXT NOT NULL DEFAULT ''  -- What the name filter found, one problem per line.
 );
 CREATE INDEX IF NOT EXISTS sightings_created_at ON sightings(created_at);
 CREATE TABLE IF NOT EXISTS likes (
@@ -340,14 +354,27 @@ CREATE TABLE IF NOT EXISTS reports (
     user_key TEXT NOT NULL REFERENCES users(key) ON DELETE CASCADE,
     PRIMARY KEY (sighting_id, user_key)
 );
+CREATE TABLE IF NOT EXISTS moderation_log (
+    at REAL NOT NULL,
+    admin TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
 """
+
+# Columns added after the first release; databases made before them get them at startup.
+MIGRATIONS = {
+    "users": {"is_admin": "INTEGER NOT NULL DEFAULT 0", "banned_at": "REAL"},
+    "sightings": {"status": "TEXT NOT NULL DEFAULT 'visible'", "flags": "TEXT NOT NULL DEFAULT ''"},
+}
 
 # Visible sightings: not expired, not reported by this user and not hidden by reports.
 SIGHTINGS_QUERY = """
 SELECT s.*, COUNT(l.user_key) AS likes_count, COALESCE(MAX(l.user_key = :user_key), 0) AS liked_by_me,
     COALESCE(s.owner = :user_key, 0) AS mine
 FROM sightings s LEFT JOIN likes l ON l.sighting_id = s.id
-WHERE s.created_at >= :cutoff AND (:id IS NULL OR s.id = :id)
+WHERE s.created_at >= :cutoff AND (:id IS NULL OR s.id = :id) AND s.status = 'visible'
     AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.sighting_id = s.id AND r.user_key = :user_key)
     AND (SELECT COUNT(*) FROM reports r WHERE r.sighting_id = s.id) < :hide_after
 GROUP BY s.id
@@ -366,7 +393,8 @@ def sighting_cutoff() -> float:
 
 def public_sighting(row: Any) -> dict[str, Any]:
     item = dict(row)
-    del item["owner"]
+    for private in ("owner", "status", "flags"):
+        item.pop(private, None)
     item["created_at"] = datetime.fromtimestamp(item["created_at"], timezone.utc).isoformat()
     item["liked_by_me"] = bool(item["liked_by_me"])
     item["mine"] = bool(item["mine"])
@@ -382,6 +410,11 @@ class Store:
         with self._read() as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(SCHEMA)
+            for table, columns in MIGRATIONS.items():
+                existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for column, definition in columns.items():
+                    if column not in existing:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @contextmanager
     def _read(self) -> Iterator[sqlite3.Connection]:
@@ -421,9 +454,9 @@ class Store:
             db.execute("DELETE FROM sightings WHERE created_at < ?", (sighting_cutoff(),))
             db.execute(
                 "INSERT INTO sightings (id, lat, lon, route, note, reporter, owner, created_at, stop_id, stop_name,"
-                " distance_to_stop_m) VALUES (:id, :lat, :lon, :route, :note, :reporter, :owner, :created_at,"
-                " :stop_id, :stop_name, :distance_to_stop_m)",
-                sighting,
+                " distance_to_stop_m, status, flags) VALUES (:id, :lat, :lon, :route, :note, :reporter, :owner,"
+                " :created_at, :stop_id, :stop_name, :distance_to_stop_m, :status, :flags)",
+                {"status": "visible", "flags": "", **sighting},
             )
             if sighting["owner"]:
                 db.execute("UPDATE users SET sightings_count = sightings_count + 1 WHERE key = ?", (sighting["owner"],))
@@ -480,7 +513,107 @@ class Store:
             user = db.execute("SELECT * FROM users WHERE key = ?", (username.casefold(),)).fetchone()
         if not user or not secrets.compare_digest(hash_password(password, user["salt"]), user["password_hash"]):
             return None
+        if user["banned_at"] is not None:
+            raise PermissionError(user["username"])
         return {"username": user["username"]}
+
+    def is_admin(self, user_key: str | None) -> bool:
+        if not user_key:
+            return False
+        with self._read() as db:
+            row = db.execute("SELECT is_admin FROM users WHERE key = ? AND banned_at IS NULL", (user_key,)).fetchone()
+        return bool(row and row["is_admin"])
+
+    def set_admin(self, username: str, admin: bool) -> bool:
+        with self._write() as db:
+            return bool(db.execute(
+                "UPDATE users SET is_admin = ? WHERE key = ?", (int(admin), username.casefold())
+            ).rowcount)
+
+    def delete_account(self, user_key: str) -> None:
+        """Deletes the account, its sessions, likes, reports and its own sightings; XP it gave others stays."""
+        with self._write() as db:
+            db.execute("DELETE FROM sightings WHERE owner = ?", (user_key,))
+            db.execute("DELETE FROM users WHERE key = ?", (user_key,))
+
+    # Moderation. Every action is logged with the admin's name, and the log is kept MODERATION_LOG_DAYS.
+
+    def _log(self, db: sqlite3.Connection, admin: str, action: str, target: str, detail: str = "") -> None:
+        now = time.time()
+        db.execute("DELETE FROM moderation_log WHERE at < ?", (now - MODERATION_LOG_DAYS * 24 * 60 * 60,))
+        db.execute("INSERT INTO moderation_log VALUES (?, ?, ?, ?, ?)", (now, admin, action, target, detail))
+
+    def admin_overview(self) -> dict[str, list[dict[str, Any]]]:
+        with self._read() as db:
+            sightings = [
+                {
+                    **dict(row),
+                    "created_at": datetime.fromtimestamp(row["created_at"], timezone.utc).isoformat(),
+                    "flags": [flag for flag in row["flags"].split("\n") if flag],
+                }
+                for row in db.execute(
+                    "SELECT s.*, u.username AS owner_name, u.banned_at IS NOT NULL AS owner_banned,"
+                    " (SELECT COUNT(*) FROM reports r WHERE r.sighting_id = s.id) AS reports_count,"
+                    " (SELECT COUNT(*) FROM likes l WHERE l.sighting_id = s.id) AS likes_count"
+                    " FROM sightings s LEFT JOIN users u ON u.key = s.owner"
+                    " WHERE s.created_at >= ? ORDER BY s.created_at DESC LIMIT ?",
+                    (sighting_cutoff(), MAX_SIGHTINGS),
+                )
+            ]
+            users = [
+                {**dict(row), "created_at": datetime.fromtimestamp(row["created_at"], timezone.utc).isoformat()}
+                for row in db.execute(
+                    "SELECT username, created_at, xp, sightings_count, is_admin, banned_at IS NOT NULL AS banned"
+                    " FROM users ORDER BY banned_at IS NULL, created_at DESC LIMIT 500"
+                )
+            ]
+            log = [
+                {**dict(row), "at": datetime.fromtimestamp(row["at"], timezone.utc).isoformat()}
+                for row in db.execute(
+                    "SELECT * FROM moderation_log WHERE at >= ? ORDER BY at DESC LIMIT 200",
+                    (time.time() - MODERATION_LOG_DAYS * 24 * 60 * 60,),
+                )
+            ]
+        for item in sightings:
+            item.pop("owner")
+        return {
+            "pending": [item for item in sightings if item["status"] == "pending"],
+            "reported": sorted(
+                (item for item in sightings if item["status"] == "visible" and item["reports_count"]),
+                key=lambda item: -item["reports_count"],
+            ),
+            "active": [item for item in sightings if item["status"] == "visible" and not item["reports_count"]],
+            "users": users,
+            "log": log,
+        }
+
+    def moderate_sighting(self, sighting_id: str, action: str, admin: str) -> None:
+        """approve: shows a held sighting and clears its reports. delete: removes it."""
+        with self._write() as db:
+            row = db.execute("SELECT reporter, note, stop_name FROM sightings WHERE id = ?", (sighting_id,)).fetchone()
+            if not row:
+                raise LookupError(sighting_id)
+            if action == "approve":
+                db.execute("UPDATE sightings SET status = 'visible' WHERE id = ?", (sighting_id,))
+                db.execute("DELETE FROM reports WHERE sighting_id = ?", (sighting_id,))
+            else:
+                db.execute("DELETE FROM sightings WHERE id = ?", (sighting_id,))
+            self._log(db, admin, action, row["reporter"], f"{row['stop_name']}: {row['note']}")
+
+    def set_banned(self, username: str, banned: bool, admin: str) -> None:
+        """A ban logs the user out and deletes their active sightings; admins cannot be banned."""
+        key = username.casefold()
+        with self._write() as db:
+            user = db.execute("SELECT username, is_admin FROM users WHERE key = ?", (key,)).fetchone()
+            if not user:
+                raise LookupError(username)
+            if banned and user["is_admin"]:
+                raise ValueError("Administratorer kan ikke utestenges.")
+            db.execute("UPDATE users SET banned_at = ? WHERE key = ?", (time.time() if banned else None, key))
+            if banned:
+                db.execute("DELETE FROM sessions WHERE user_key = ?", (key,))
+                db.execute("DELETE FROM sightings WHERE owner = ?", (key,))
+            self._log(db, admin, "ban" if banned else "unban", user["username"])
 
     def stats(self, username: str) -> dict[str, int]:
         with self._read() as db:
@@ -513,7 +646,7 @@ class Store:
         with self._read() as db:
             row = db.execute(
                 "SELECT u.username FROM sessions s JOIN users u ON u.key = s.user_key"
-                " WHERE s.token = ? AND s.expires_at >= ?",
+                " WHERE s.token = ? AND s.expires_at >= ? AND u.banned_at IS NULL",
                 (token, time.time()),
             ).fetchone()
         return {"username": row["username"]} if row else None
@@ -526,6 +659,8 @@ class Store:
 
 transit_data = TransitData(DATA_DIR)
 store = Store(DB_FILE)
+# Stop names tell the name filter which names are places, such as Ola Narr in Oslo.
+name_filter = moderation.NameFilter(stop["name"] for stop in transit_data.stops_by_id.values())
 # ponytail: in-memory and per client IP; resets on restart.
 recent_requests: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 RATE_LOCK = threading.Lock()
@@ -577,8 +712,11 @@ class AppHandler(SimpleHTTPRequestHandler):
         if parsed.path.startswith("/api/"):
             self.handle_api_get(parsed)
             return
-        if parsed.path == "/":
-            self.path = "/index.html"
+        if parsed.path in ADMIN_FILES:
+            self.send_admin_file(*ADMIN_FILES[parsed.path])
+            return
+        if parsed.path in PAGES:
+            self.path = PAGES[parsed.path]
         self.static_file = True
         if self.command == "HEAD":
             super().do_HEAD()
@@ -619,6 +757,12 @@ class AppHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/auth/logout":
             self.handle_logout()
             return
+        if parsed.path == "/api/auth/delete":
+            self.handle_delete_account()
+            return
+        if len(parts) == 6 and parts[:3] == ["", "api", "admin"]:
+            self.handle_admin_action(parts[3], unquote(parts[4]), parts[5])
+            return
         self.send_json({"error": "Ukjent adresse."}, status=HTTPStatus.NOT_FOUND)
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -633,7 +777,14 @@ class AppHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/me":
             user = self.current_user()
             stats = store.stats(user["username"]) if user else None
+            if user and store.is_admin(user["username"].casefold()):
+                user["admin"] = True
             self.send_json({"user": user, "stats": stats})
+            return
+
+        if parsed.path == "/api/admin/overview":
+            if self.current_admin():
+                self.send_json(store.admin_overview())
             return
 
         if parsed.path == "/api/sightings":
@@ -669,8 +820,6 @@ class AppHandler(SimpleHTTPRequestHandler):
         self.send_json({"error": "Ukjent adresse."}, status=HTTPStatus.NOT_FOUND)
 
     def handle_api_post_sighting(self) -> None:
-        if self.reject_if_rate_limited("sighting"):
-            return
         user = self.current_user()
         data = self.read_json_body()
         if data is None:
@@ -692,6 +841,23 @@ class AppHandler(SimpleHTTPRequestHandler):
         # A known stop ID wins; without a typed name the nearest stop fills in both ID and name.
         stop = transit_data.stops_by_id.get(stop_id) or (None if stop_name else nearest)
 
+        # Text that may identify a person is held for a moderator, once the user has seen why.
+        flags = name_filter.problems(note) + ([] if stop else name_filter.problems(stop_name))
+        flags = list(dict.fromkeys(flags))
+        if flags and data.get("confirm_flagged") is not True:
+            self.send_json(
+                {
+                    "error": "Teksten kan identifisere en person (" + "; ".join(flags) + ")."
+                    " Beskriv hva som skjer, ikke hvem.",
+                    "flags": flags,
+                    "needs_confirmation": True,
+                },
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
+            )
+            return
+        if self.reject_if_rate_limited("sighting"):
+            return
+
         owner = user["username"].casefold() if user else None
         sighting = {
             "id": secrets.token_hex(16),
@@ -705,10 +871,15 @@ class AppHandler(SimpleHTTPRequestHandler):
             "stop_id": stop["id"] if stop else "",
             "stop_name": stop["name"] if stop else stop_name or "Ukjent sted",
             "distance_to_stop_m": nearest["distance_m"] if nearest else None,
+            "status": "pending" if flags else "visible",
+            "flags": "\n".join(flags),
         }
         store.add_sighting(sighting)
         self.send_json(
-            public_sighting({**sighting, "likes_count": 0, "liked_by_me": 0, "mine": bool(owner)}),
+            {
+                **public_sighting({**sighting, "likes_count": 0, "liked_by_me": 0, "mine": bool(owner)}),
+                "pending": bool(flags),
+            },
             status=HTTPStatus.CREATED,
         )
 
@@ -759,7 +930,14 @@ class AppHandler(SimpleHTTPRequestHandler):
             return
         username = compact_whitespace(str(data.get("username") or ""))
         password = str(data.get("password") or "")
-        user = store.authenticate(username, password)
+        try:
+            user = store.authenticate(username, password)
+        except PermissionError:
+            self.send_json(
+                {"error": f"Kontoen er utestengt. Ta kontakt på {CONTACT_EMAIL} hvis du mener det er feil."},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return
         if not user:
             self.send_json({"error": "Feil brukernavn eller passord."}, status=HTTPStatus.UNAUTHORIZED)
             return
@@ -769,6 +947,70 @@ class AppHandler(SimpleHTTPRequestHandler):
     def handle_logout(self) -> None:
         store.delete_session(self.cookie_value(SESSION_COOKIE))
         self.send_json({"ok": True}, clear_cookie=True)
+
+    def handle_delete_account(self) -> None:
+        """Needs the password again, so a forgotten open session cannot delete the account."""
+        if self.reject_if_rate_limited("login"):
+            return
+        user = self.current_user()
+        data = self.read_json_body()
+        if data is None:
+            return
+        if not user:
+            self.send_json({"error": "Logg inn for å slette kontoen."}, status=HTTPStatus.UNAUTHORIZED)
+            return
+        if not store.authenticate(user["username"], str(data.get("password") or "")):
+            self.send_json({"error": "Feil passord."}, status=HTTPStatus.FORBIDDEN)
+            return
+        store.delete_account(user["username"].casefold())
+        self.send_json({"ok": True}, clear_cookie=True)
+
+    def send_admin_file(self, name: str, content_type: str) -> None:
+        """Admins get the panel; everyone else gets the same 404 as for a page that does not exist."""
+        user = self.current_user()
+        if not (user and store.is_admin(user["username"].casefold())):
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
+        body = (ADMIN_DIR / name).read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")  # Not kept by the browser after logout.
+        self.send_header("X-Robots-Tag", "noindex")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def current_admin(self) -> str | None:
+        """The admin's username, or None after answering 401 or 403."""
+        user = self.current_user()
+        if not user:
+            self.send_json({"error": "Logg inn som administrator."}, status=HTTPStatus.UNAUTHORIZED)
+            return None
+        if not store.is_admin(user["username"].casefold()):
+            self.send_json({"error": "Du har ikke tilgang til adminpanelet."}, status=HTTPStatus.FORBIDDEN)
+            return None
+        return user["username"]
+
+    def handle_admin_action(self, kind: str, target: str, action: str) -> None:
+        if (kind, action) not in {("sightings", "approve"), ("sightings", "delete"), ("users", "ban"), ("users", "unban")}:
+            self.send_json({"error": "Ukjent adresse."}, status=HTTPStatus.NOT_FOUND)
+            return
+        admin = self.current_admin()
+        if not admin:
+            return
+        try:
+            if kind == "sightings":
+                store.moderate_sighting(target, action, admin)
+            else:
+                store.set_banned(target, action == "ban", admin)
+        except LookupError:
+            self.send_json({"error": "Fant den ikke. Den kan ha utløpt."}, status=HTTPStatus.NOT_FOUND)
+            return
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json({"ok": True})
 
     def validate_credentials(self, username: str, password: str) -> str | None:
         if len(username) < 3:
@@ -902,6 +1144,13 @@ class AppServer(ThreadingHTTPServer):
 
 
 def run() -> None:
+    # python3 server.py make-admin <brukernavn> | remove-admin <brukernavn>
+    if len(sys.argv) == 3 and sys.argv[1] in ("make-admin", "remove-admin"):
+        admin = sys.argv[1] == "make-admin"
+        if not store.set_admin(sys.argv[2], admin):
+            sys.exit(f"Fant ingen bruker som heter {sys.argv[2]}.")
+        print(f"{sys.argv[2]} er {'nå' if admin else 'ikke lenger'} administrator.")
+        return
     host = "127.0.0.1"
     port = 8080
     server = AppServer((host, port), AppHandler)

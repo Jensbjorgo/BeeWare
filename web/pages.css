@@ -1,0 +1,94 @@
+/* Text pages (privacy, terms) and the admin panel. Same colours and font as the map app. */
+@font-face {
+  font-family: "Commissioner";
+  src: url("/fonts/Commissioner-Variable.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #efce68;
+  --surface: #fffefa;
+  --surface-muted: #f0f2eb;
+  --text: #2c352a;
+  --muted: #6b7468;
+  --line: #424d12;
+  --line-soft: #d9ddcc;
+  --accent: #e8c547;
+  --accent-soft: #fbf3cf;
+  --success: #3c6550;
+  --error: #a04438;
+  --radius: 16px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  color: var(--text);
+  background: var(--bg);
+  font: 400 15px / 1.6 "Commissioner", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.page { width: min(760px, 100% - 32px); margin: 32px auto 64px; }
+.page.wide { width: min(1100px, 100% - 32px); }
+
+.page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+.page-head a { color: var(--line); font-weight: 600; text-underline-offset: 3px; }
+.page-brand { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 22px; font-weight: 700; }
+
+.sheet { padding: 32px; border: 2px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.sheet h1 { margin: 0 0 4px; font-size: 28px; line-height: 1.2; }
+.sheet h2 { margin: 32px 0 8px; font-size: 18px; }
+.sheet p, .sheet li { max-width: 68ch; }
+.sheet a { color: var(--line); text-underline-offset: 2px; }
+.updated { margin: 0 0 24px; color: var(--muted); font-size: 13px; }
+.callout { margin: 16px 0; padding: 16px; border-left: 4px solid var(--accent); border-radius: 8px; background: var(--accent-soft); }
+.callout p { margin: 0; }
+.callout p + p { margin-top: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { padding: 8px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; }
+th { font-weight: 600; }
+
+/* Admin panel */
+.admin-status { min-height: 1.6em; margin: 0 0 16px; color: var(--muted); }
+.admin-status.error { color: var(--error); }
+.admin-status.ok { color: var(--success); }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.tabs button, .actions button {
+  min-height: 40px;
+  padding: 6px 14px;
+  border: 2px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tabs button[aria-selected="true"] { background: var(--accent); }
+.tabs .count { margin-left: 6px; padding: 0 7px; border-radius: 999px; background: var(--surface-muted); font-size: 12px; }
+.tabs button[aria-selected="true"] .count { background: var(--surface); }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.actions .approve { border-color: var(--success); color: var(--success); }
+.actions .danger { border-color: var(--error); color: var(--error); }
+.actions button:disabled { opacity: 0.5; cursor: default; }
+.items { display: grid; gap: 12px; }
+.item { padding: 16px; border: 2px solid var(--line-soft); border-radius: 12px; background: var(--surface); }
+.item.flagged { border-color: var(--error); }
+.item header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.item .note { margin: 8px 0; font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.meta { color: var(--muted); font-size: 13px; }
+.flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.flag { padding: 2px 8px; border-radius: 6px; background: #f6dcd7; color: var(--error); font-size: 12px; font-weight: 600; }
+.empty { color: var(--muted); }
+
+@media (max-width: 600px) {
+  .sheet { padding: 20px; }
+  .sheet h1 { font-size: 24px; }
+  table { font-size: 13px; }
+}

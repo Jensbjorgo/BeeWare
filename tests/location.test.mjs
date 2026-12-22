@@ -4,13 +4,14 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../web/basemap.js", import.meta.url), "utf8")
+  + "\n" + await readFile(new URL("../web/motion.js", import.meta.url), "utf8")
   + "\n" + await readFile(new URL("../web/app.js", import.meta.url), "utf8");
 
 const reply = (payload, ok = true) => Promise.resolve({ ok, json: async () => payload });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // `route(url, options)` may return a response promise; anything else gets the default reply.
-async function setup(route = () => undefined, { vectorSupport = true, vectorFailure = false } = {}) {
+async function setup(route = () => undefined, { vectorSupport = true, vectorFailure = false, confirm = () => true } = {}) {
   const elements = new Map();
   const element = (selector) => {
     if (!elements.has(selector)) elements.set(selector, {
@@ -85,7 +86,7 @@ async function setup(route = () => undefined, { vectorSupport = true, vectorFail
     AbortController,
     setInterval(callback) { intervals++; poll = callback; },
     setTimeout(callback, delay) { timeouts.set(callback, elapsed + delay); return callback; },
-    confirm: () => true,
+    confirm,
     clearTimeout(callback) { timeouts.delete(callback); },
   });
   const app = vm.runInContext(
@@ -1093,4 +1094,41 @@ test("GPS working again does not hide a stop search error that comes later", asy
   answerSearch(reply({ error: "Holdeplassøket feilet." }, false));  // ... and the search then fails.
   await search;
   assert.match(status.textContent, /Holdeplassøket feilet/);
+});
+
+test("a note that may name someone is sent for approval only after the user confirms", async () => {
+  for (const answer of [false, true]) {
+    const posts = [];
+    const questions = [];
+    const app = await setup((url, options) => {
+      if (url !== "/api/sightings" || options?.method !== "POST") return undefined;
+      const body = JSON.parse(options.body);
+      posts.push(body);
+      return body.confirm_flagged
+        ? reply({ reporter: "Anonym", pending: true })
+        : reply({ error: "Teksten kan identifisere en person (navn: Ola).", needs_confirmation: true }, false);
+    }, { confirm: (question) => { questions.push(question); return answer; } });
+    app.updateSelection(58, 8);
+    for (const id of ["#stopInput", "#routeInput"]) app.element(id).value = "";
+    app.element("#noteInput").value = "Ola selger";
+    await app.element("#reportForm").submit({ preventDefault() {} });
+    await settle();
+    assert.equal(questions.length, 1);
+    assert.match(questions[0], /navn: Ola/);
+    assert.deepEqual(posts.map((post) => post.confirm_flagged ?? false), answer ? [false, true] : [false]);
+    if (answer) {
+      assert.equal(app.element("#formStatus").textContent, "Observasjonen er sendt til godkjenning og vises når en moderator har sett på den.");
+      assert.equal(app.element("#noteInput").value, "");
+    } else {
+      assert.equal(app.element("#formStatus").textContent, "Teksten kan identifisere en person (navn: Ola).");
+      assert.equal(app.element("#noteInput").value, "Ola selger");  // Kept so the user can rewrite it.
+    }
+  }
+});
+
+test("the admin link shows only for admins, and account tools only when logged in", async () => {
+  const app = await setup((url) => url === "/api/me" ? reply({ user: { username: "jens", admin: true }, stats: null }) : undefined);
+  await app.loadCurrentUser();
+  assert.equal(app.element("#adminLink").hidden, false);
+  assert.equal(app.element("#accountTools").classList.hidden, false);
 });

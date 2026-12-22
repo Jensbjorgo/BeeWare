@@ -39,7 +39,9 @@ def run_in_copy(test, code, data=None):
     with tempfile.TemporaryDirectory() as directory:
         target = Path(directory)
         shutil.copy(ROOT / "server.py", target / "server.py")
+        shutil.copy(ROOT / "moderation.py", target / "moderation.py")
         shutil.copytree(ROOT / "web", target / "web")
+        shutil.copytree(ROOT / "admin", target / "admin")
         (target / "data").mkdir()
         for name, text in (data or {}).items():
             (target / "data" / name).write_text(text, encoding="utf-8")
@@ -353,6 +355,149 @@ assert request("POST", f"/api/sightings/{kept}/delete", headers=users["alice"])[
 assert visible() == [] and sql("SELECT COUNT(*) FROM likes")[0][0] == 0
 assert request("GET", "/api/me", headers=users["alice"])[1]["stats"]["xp"] == 10  # XP given stays.
 assert request("POST", "/api/sightings//delete", headers=users["alice"])[0] == 400
+""")
+
+    def test_text_naming_a_person_waits_for_a_moderator(self):
+        run_in_copy(self, """
+alice = session(request("POST", "/api/auth/register", {"username": "alice", "password": "secret1"})[2])
+def visible():
+    return [item["note"] for item in request("GET", "/api/sightings")[1]["items"]]
+# A place named after someone is fine; a person is not, until the user confirms and a moderator approves.
+status, item, _ = request("POST", "/api/sightings", {"lat": 59.91, "lon": 10.74, "note": "Slåssing på Karl Johan"}, alice)
+assert status == 201 and item["pending"] is False and "status" not in item and "flags" not in item
+status, payload, _ = request("POST", "/api/sightings", {"lat": 59.91, "lon": 10.74, "note": "Ola selger ved inngangen"}, alice)
+assert status == 422 and payload["needs_confirmation"] and payload["flags"] == ["navn: Ola"], payload
+assert visible() == ["Slåssing på Karl Johan"]
+status, item, _ = request("POST", "/api/sightings", {"lat": 59.91, "lon": 10.74, "note": "Ola selger ved inngangen",
+                                                     "confirm_flagged": True}, alice)
+assert status == 201 and item["pending"] is True
+assert visible() == ["Slåssing på Karl Johan"]  # Held back, also from its owner.
+assert request("GET", "/api/sightings", headers=alice)[1]["items"][0]["note"] == "Slåssing på Karl Johan"
+# A typed place is checked too, but a stop picked from the list is not.
+status, payload, _ = request("POST", "/api/sightings", {"lat": 59.91, "lon": 10.74, "stop_name": "Hos Kari, ring 98765432"},
+                             headers={"X-Forwarded-For": "10.0.0.9"})
+assert status == 422 and payload["flags"] == ["telefonnummer", "navn: Kari"], payload
+assert sql("SELECT status, flags FROM sightings WHERE note = 'Ola selger ved inngangen'")[0][:] == ("pending", "navn: Ola")
+""")
+
+    def test_admins_moderate_sightings_and_ban_users(self):
+        run_in_copy(self, """
+def register(name, ip):
+    return session(request("POST", "/api/auth/register", {"username": name, "password": "secret1"},
+                           {"X-Forwarded-For": ip})[2])
+admin, bob, carol = register("admin", "10.0.0.1"), register("bob", "10.0.0.2"), register("carol", "10.0.0.3")
+assert request("GET", "/api/admin/overview")[0] == 401
+assert request("GET", "/api/admin/overview", headers=admin)[0] == 403
+assert request("GET", "/api/me", headers=admin)[1]["user"] == {"username": "admin"}
+assert server.store.set_admin("Admin", True) and not server.store.set_admin("nobody", True)
+assert request("GET", "/api/me", headers=admin)[1]["user"] == {"username": "admin", "admin": True}
+def post(note, who, ip, **extra):
+    return request("POST", "/api/sightings", {"lat": 58, "lon": 8, "note": note, **extra}, {**who, "X-Forwarded-For": ip})[1]["id"]
+held = post("Per Hansen truet meg", bob, "10.1.0.1", confirm_flagged=True)
+reported = post("Roping og bråk", bob, "10.1.0.2")
+calm = post("Mye folk", carol, "10.1.0.3")
+request("POST", f"/api/sightings/{reported}/report", headers=carol)
+overview = request("GET", "/api/admin/overview", headers=admin)[1]
+assert [item["id"] for item in overview["pending"]] == [held] and overview["pending"][0]["flags"] == ["navn: Hansen"]
+assert [(item["id"], item["reports_count"]) for item in overview["reported"]] == [(reported, 1)]
+assert [item["id"] for item in overview["active"]] == [calm] and overview["active"][0]["owner_name"] == "carol"
+assert "owner" not in overview["active"][0] and "password_hash" not in overview["users"][0]
+# Only admins act, and only on known actions.
+assert request("POST", f"/api/admin/sightings/{held}/approve", headers=bob)[0] == 403
+assert request("POST", f"/api/admin/sightings/{held}/publish", headers=admin)[0] == 404
+assert request("POST", "/api/admin/sightings/missing/delete", headers=admin)[0] == 404
+assert request("POST", f"/api/admin/sightings/{held}/approve", headers={**admin, "Origin": "http://evil.example"})[0] == 403
+assert request("POST", f"/api/admin/sightings/{held}/approve", headers=admin)[1] == {"ok": True}
+assert request("POST", f"/api/admin/sightings/{reported}/approve", headers=admin)[1] == {"ok": True}
+notes = sorted(item["note"] for item in request("GET", "/api/sightings", headers=carol)[1]["items"])
+assert notes == ["Mye folk", "Per Hansen truet meg", "Roping og bråk"]  # Approval also clears carol's report.
+assert request("POST", f"/api/admin/sightings/{calm}/delete", headers=admin)[1] == {"ok": True}
+# A ban logs bob out, deletes his sightings and refuses his next login; admins cannot be banned.
+assert request("POST", "/api/admin/users/admin/ban", headers=admin)[0] == 400
+assert request("POST", "/api/admin/users/Bob/ban", headers=admin)[1] == {"ok": True}
+assert request("GET", "/api/me", headers=bob)[1]["user"] is None
+assert request("GET", "/api/sightings")[1]["items"] == []
+status, payload, _ = request("POST", "/api/auth/login", {"username": "bob", "password": "secret1"})
+assert status == 403 and "utestengt" in payload["error"]
+request("POST", "/api/admin/users/bob/unban", headers=admin)
+assert request("POST", "/api/auth/login", {"username": "bob", "password": "secret1"})[0] == 200
+log = request("GET", "/api/admin/overview", headers=admin)[1]["log"]
+assert [entry["action"] for entry in log] == ["unban", "ban", "delete", "approve", "approve"], log
+assert log[2]["detail"].endswith(": Mye folk") and log[0]["admin"] == "admin"
+# The log is kept for 30 days.
+sql("UPDATE moderation_log SET at = at - 31 * 24 * 3600")
+request("POST", "/api/admin/users/bob/ban", headers=admin)
+assert [entry["action"] for entry in request("GET", "/api/admin/overview", headers=admin)[1]["log"]] == ["ban"]
+""")
+
+    def test_users_delete_their_account_with_its_sightings(self):
+        run_in_copy(self, """
+alice = session(request("POST", "/api/auth/register", {"username": "alice", "password": "secret1"})[2])
+bob = session(request("POST", "/api/auth/register", {"username": "bob", "password": "secret1"}, {"X-Forwarded-For": "10.0.0.2"})[2])
+mine = request("POST", "/api/sightings", {"lat": 58, "lon": 8}, alice)[1]["id"]
+theirs = request("POST", "/api/sightings", {"lat": 58, "lon": 8}, {**bob, "X-Forwarded-For": "10.0.0.2"})[1]["id"]
+request("POST", f"/api/sightings/{theirs}/like", headers=alice)
+assert request("POST", "/api/auth/delete", {"password": "secret1"})[0] == 401
+assert request("POST", "/api/auth/delete", {"password": "wrong"}, alice)[0] == 403
+status, payload, cookies = request("POST", "/api/auth/delete", {"password": "secret1"}, alice)
+assert status == 200 and "Max-Age=0" in cookies[0]
+assert [item["id"] for item in request("GET", "/api/sightings")[1]["items"]] == [theirs]
+assert sql("SELECT COUNT(*) FROM users WHERE key = 'alice'")[0][0] == 0
+assert sql("SELECT COUNT(*) FROM likes")[0][0] == sql("SELECT COUNT(*) FROM sessions WHERE user_key = 'alice'")[0][0] == 0
+assert request("GET", "/api/me", headers=bob)[1]["stats"]["xp"] == 10  # XP given stays.
+assert request("POST", "/api/auth/login", {"username": "alice", "password": "secret1"})[0] == 401
+""")
+
+    def test_a_database_from_before_moderation_gets_the_new_columns(self):
+        run_in_copy(self, """
+import sqlite3
+path = server.STORAGE_DIR / "old.db"
+with sqlite3.connect(path) as db:
+    db.executescript(\"\"\"
+    CREATE TABLE users (key TEXT PRIMARY KEY, username TEXT NOT NULL, salt TEXT NOT NULL, password_hash TEXT NOT NULL,
+        created_at REAL NOT NULL, xp INTEGER NOT NULL DEFAULT 0, likes_received INTEGER NOT NULL DEFAULT 0,
+        sightings_count INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE sightings (id TEXT PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL, route TEXT NOT NULL,
+        note TEXT NOT NULL, reporter TEXT NOT NULL, owner TEXT, created_at REAL NOT NULL, stop_id TEXT NOT NULL,
+        stop_name TEXT NOT NULL, distance_to_stop_m INTEGER);
+    \"\"\")
+    db.execute("INSERT INTO sightings VALUES ('old', 58, 8, '', 'Gammel', 'Anonym', NULL, ?, '', 'Sted', NULL)", (time.time(),))
+db.close()
+store = server.Store(path)
+assert [item["note"] for item in store.list_sightings()] == ["Gammel"]
+assert store.admin_overview()["active"][0]["flags"] == []
+""")
+
+    def test_legal_pages_are_public_and_the_admin_panel_is_hidden_from_non_admins(self):
+        run_in_copy(self, """
+def get(path, headers=None, method="GET"):
+    connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1])
+    connection.request(method, path, headers=headers or {})
+    response = connection.getresponse()
+    return response.status, response.read().decode(), response.headers
+for path, text in (("/personvern", "Personvernerklæring"), ("/vilkar", "Vilkår og regler")):
+    status, body, _ = get(path)
+    assert status == 200 and text in body and "bjorgojens@gmail.com" in body, path
+user = session(request("POST", "/api/auth/register", {"username": "user", "password": "secret1"})[2])
+admin = session(request("POST", "/api/auth/register", {"username": "boss", "password": "secret1"}, {"X-Forwarded-For": "10.0.0.2"})[2])
+server.store.set_admin("boss", True)
+missing = get("/missing")[1]
+# Anonymous users, ordinary users and any spelling or folder trick get the same 404 as a missing page.
+paths = ("/admin", "/admin.js", "/admin.html", "/ADMIN.html", "/Admin.js", "/admin/admin.html", "/../admin/admin.js",
+         "/%61dmin", "/admin/", "//admin.js", "/./admin.js")
+for headers in (None, user):
+    for path in paths:
+        for method in ("GET", "HEAD"):
+            status, body, _ = get(path, headers, method)
+            assert status == 404 and "moderering" not in body.lower() and (method == "HEAD" or body == missing), (path, headers, status)
+# A banned admin loses access too; an admin gets the panel, kept out of caches and search engines.
+for path, text in (("/admin", "BeeWare moderering"), ("/admin.js", "/api/admin/overview")):
+    status, body, headers = get(path, admin)
+    assert status == 200 and text in body, path
+    assert headers["Cache-Control"] == "no-store" and headers["X-Robots-Tag"] == "noindex", path
+    assert "frame-ancestors 'none'" in headers["Content-Security-Policy"], path
+sql("UPDATE users SET banned_at = 1 WHERE key = 'boss'")
+assert get("/admin", admin)[0] == 404
 """)
 
     def test_nearest_stop_is_the_closest_one_and_names_match_ids(self):

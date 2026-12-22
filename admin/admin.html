@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="no">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <title>Moderering – BeeWare</title>
+    <link rel="stylesheet" href="/pages.css" />
+  </head>
+  <body>
+    <div class="page wide">
+      <header class="page-head">
+        <h1 class="page-brand">BeeWare moderering</h1>
+        <a href="/">Tilbake til kartet</a>
+      </header>
+
+      <p id="adminStatus" class="admin-status" role="status" aria-live="polite">Laster…</p>
+
+      <nav id="tabs" class="tabs" role="tablist" aria-label="Moderering" hidden>
+        <button type="button" role="tab" data-tab="pending" aria-selected="true">Venter på godkjenning<span class="count" data-count="pending">0</span></button>
+        <button type="button" role="tab" data-tab="reported" aria-selected="false">Rapportert<span class="count" data-count="reported">0</span></button>
+        <button type="button" role="tab" data-tab="active" aria-selected="false">Andre aktive<span class="count" data-count="active">0</span></button>
+        <button type="button" role="tab" data-tab="users" aria-selected="false">Brukere</button>
+        <button type="button" role="tab" data-tab="log" aria-selected="false">Logg</button>
+      </nav>
+
+      <main id="panel" class="items" role="tabpanel"></main>
+    </div>
+    <script src="/admin.js" type="module"></script>
+  </body>
+</html>
